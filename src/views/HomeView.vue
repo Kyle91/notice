@@ -67,7 +67,7 @@
       color="primary"
       elevation="4"
       class="fab-add"
-      @click="showAddDialog = true"
+      @click="handleAdd"
     >
       <v-icon size="32">mdi-plus</v-icon>
     </v-btn>
@@ -133,6 +133,11 @@ async function handleSave(data: CreateReminderRequest | UpdateReminderRequest) {
 function handleCloseForm() {
   showAddDialog.value = false
   editingReminder.value = null
+}
+
+function handleAdd() {
+  editingReminder.value = null
+  showAddDialog.value = true
 }
 
 function handleEdit(reminder: Reminder) {
