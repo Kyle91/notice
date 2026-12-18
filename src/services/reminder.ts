@@ -5,6 +5,14 @@ export async function getReminders(): Promise<Reminder[]> {
   return invoke('get_reminders')
 }
 
+export async function exportReminders(): Promise<number | null> {
+  return invoke('export_reminders')
+}
+
+export async function importReminders(): Promise<{ imported: number, skipped: number } | null> {
+  return invoke('import_reminders')
+}
+
 export async function getReminder(uuid: string): Promise<Reminder | null> {
   return invoke('get_reminder', { uuid })
 }

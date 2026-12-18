@@ -1,9 +1,9 @@
-use rusqlite::{params, Row};
+use rusqlite::{params, Connection, Row};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use crate::models::reminder::{
     Reminder, CreateReminderRequest, UpdateReminderRequest,
-    RemindType, SyncStatus, ReminderLink,
+    RemindType, SyncStatus, ReminderConfig,
 };
 use crate::storage::database::get_connection;
 
@@ -59,9 +59,12 @@ fn row_to_reminder(row: &Row) -> rusqlite::Result<Reminder> {
 }
 
 pub fn get_all() -> Result<Vec<Reminder>, rusqlite::Error> {
-    let conn = get_connection().lock().unwrap();
+    read_all(&get_connection().lock().unwrap())
+}
+
+pub(crate) fn read_all(conn: &Connection) -> rusqlite::Result<Vec<Reminder>> {
     let mut stmt = conn.prepare(
-        "SELECT * FROM reminders WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at DESC"
+        "SELECT * FROM reminders WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at DESC, id ASC"
     )?;
 
     let reminders = stmt.query_map([], |row| row_to_reminder(row))?
@@ -84,10 +87,31 @@ pub fn get_by_uuid(uuid: &str) -> Result<Option<Reminder>, rusqlite::Error> {
 }
 
 pub fn create(request: CreateReminderRequest) -> Result<Reminder, rusqlite::Error> {
-    let conn = get_connection().lock().unwrap();
-    let now = Utc::now();
-    let uuid = Uuid::new_v4().to_string();
+    let uuid = Uuid::new_v4();
+    let config = ReminderConfig {
+        uuid,
+        is_enabled: true,
+        sort_order: 0,
+        last_triggered_at: None,
+        rule: request,
+    };
+    insert_config(&get_connection().lock().unwrap(), config, &Utc::now().to_rfc3339())?;
+    get_by_uuid(&uuid.to_string()).map(|opt| opt.expect("Just created reminder not found"))
+}
 
+pub fn import_configs(conn: &mut Connection, items: Vec<ReminderConfig>) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let now = Utc::now().to_rfc3339();
+    let mut imported = 0;
+    for item in items {
+        imported += insert_config(&tx, item, &now)?;
+    }
+    tx.commit()?;
+    Ok(imported)
+}
+
+fn insert_config(conn: &Connection, item: ReminderConfig, now: &str) -> rusqlite::Result<usize> {
+    let request = item.rule;
     let links_json = request.links.as_ref().map(|l| serde_json::to_string(l).unwrap());
     let weekdays_json = request.weekdays.as_ref().map(|w| serde_json::to_string(w).unwrap());
     let monthdays_json = request.monthdays.as_ref().map(|m| serde_json::to_string(m).unwrap());
@@ -97,10 +121,22 @@ pub fn create(request: CreateReminderRequest) -> Result<Reminder, rusqlite::Erro
             uuid, title, content, links, remind_time, remind_type, weekdays, monthdays,
             is_enabled, repeat_on_close, repeat_interval, is_loop, loop_interval,
             notify_on_trigger, notify_on_complete, notify_on_timeout, timeout_minutes,
-            sort_order, created_at, updated_at, version, sync_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, 'pending')",
+            sort_order, created_at, updated_at, last_triggered_at, version, sync_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending')
+        ON CONFLICT(uuid) DO UPDATE SET
+            title=excluded.title, content=excluded.content, links=excluded.links,
+            remind_time=excluded.remind_time, remind_type=excluded.remind_type,
+            weekdays=excluded.weekdays, monthdays=excluded.monthdays, is_enabled=excluded.is_enabled,
+            repeat_on_close=excluded.repeat_on_close, repeat_interval=excluded.repeat_interval,
+            is_loop=excluded.is_loop, loop_interval=excluded.loop_interval,
+            notify_on_trigger=excluded.notify_on_trigger, notify_on_complete=excluded.notify_on_complete,
+            notify_on_timeout=excluded.notify_on_timeout, timeout_minutes=excluded.timeout_minutes,
+            sort_order=excluded.sort_order, updated_at=excluded.updated_at, deleted_at=NULL,
+            last_triggered_at=excluded.last_triggered_at, last_completed_at=NULL,
+            version=reminders.version+1, sync_status='pending'
+        WHERE reminders.deleted_at IS NOT NULL",
         params![
-            uuid,
+            item.uuid.to_string(),
             request.title,
             request.content.unwrap_or_default(),
             links_json,
@@ -108,6 +144,7 @@ pub fn create(request: CreateReminderRequest) -> Result<Reminder, rusqlite::Erro
             request.remind_type.unwrap_or_default().as_str(),
             weekdays_json,
             monthdays_json,
+            item.is_enabled,
             request.repeat_on_close.unwrap_or(false) as i32,
             request.repeat_interval,
             request.is_loop.unwrap_or(false) as i32,
@@ -116,13 +153,12 @@ pub fn create(request: CreateReminderRequest) -> Result<Reminder, rusqlite::Erro
             request.notify_on_complete.unwrap_or(false) as i32,
             request.notify_on_timeout.unwrap_or(false) as i32,
             request.timeout_minutes,
-            now.to_rfc3339(),
-            now.to_rfc3339(),
+            item.sort_order,
+            now,
+            now,
+            item.last_triggered_at.map(|t| t.to_rfc3339()),
         ],
-    )?;
-
-    drop(conn);
-    get_by_uuid(&uuid).map(|opt| opt.expect("Just created reminder not found"))
+    )
 }
 
 pub fn update(request: UpdateReminderRequest) -> Result<Reminder, rusqlite::Error> {
@@ -148,8 +184,9 @@ pub fn update(request: UpdateReminderRequest) -> Result<Reminder, rusqlite::Erro
     if let Some(ref remind_time) = request.remind_time {
         updates.push("remind_time = ?");
         params_vec.push(Box::new(remind_time.clone()));
-        // 当修改提醒时间时，清除上次触发时间，以便重新触发提醒
-        updates.push("last_triggered_at = NULL");
+        // 表单总会传入时间，只有实际改时才重新安排提醒。
+        updates.push("last_triggered_at = CASE WHEN remind_time <> ? THEN NULL ELSE last_triggered_at END");
+        params_vec.push(Box::new(remind_time.clone()));
     }
     if let Some(ref remind_type) = request.remind_type {
         updates.push("remind_type = ?");
@@ -257,16 +294,17 @@ pub fn update_sort_orders(uuids: &[String]) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
-pub fn update_triggered_at(uuid: &str) -> Result<(), rusqlite::Error> {
+pub fn claim_trigger(reminder: &Reminder) -> Result<bool, rusqlite::Error> {
     let conn = get_connection().lock().unwrap();
-    let now = Utc::now();
-
-    conn.execute(
-        "UPDATE reminders SET last_triggered_at = ?, updated_at = ? WHERE uuid = ?",
-        params![now.to_rfc3339(), now.to_rfc3339(), uuid],
+    let now = Utc::now().to_rfc3339();
+    let changed = conn.execute(
+        "UPDATE reminders SET last_triggered_at = ?1, updated_at = ?1
+         WHERE uuid = ?2 AND updated_at = ?3 AND last_triggered_at IS ?4
+           AND is_enabled = 1 AND deleted_at IS NULL",
+        params![now, reminder.uuid, reminder.updated_at.to_rfc3339(),
+                reminder.last_triggered_at.map(|t| t.to_rfc3339())],
     )?;
-
-    Ok(())
+    Ok(changed == 1)
 }
 
 pub fn update_completed_at(uuid: &str) -> Result<(), rusqlite::Error> {

@@ -141,7 +141,7 @@ pub struct Reminder {
 }
 
 /// 创建提醒请求
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateReminderRequest {
     pub title: String,
@@ -159,6 +159,48 @@ pub struct CreateReminderRequest {
     pub notify_on_complete: Option<bool>,
     pub notify_on_timeout: Option<bool>,
     pub timeout_minutes: Option<i32>,
+}
+
+/// 跨设备迁移仅携带提醒配置和防止再次触发所需的时间。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderConfig {
+    pub uuid: uuid::Uuid,
+    pub is_enabled: bool,
+    pub sort_order: i32,
+    pub last_triggered_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub rule: CreateReminderRequest,
+}
+
+impl TryFrom<Reminder> for ReminderConfig {
+    type Error = uuid::Error;
+
+    fn try_from(r: Reminder) -> Result<Self, Self::Error> {
+        Ok(Self {
+            uuid: r.uuid.parse()?,
+            is_enabled: r.is_enabled,
+            sort_order: r.sort_order,
+            last_triggered_at: r.last_triggered_at,
+            rule: CreateReminderRequest {
+                title: r.title,
+                content: Some(r.content),
+                links: r.links,
+                remind_time: r.remind_time,
+                remind_type: Some(r.remind_type),
+                weekdays: r.weekdays,
+                monthdays: r.monthdays,
+                repeat_on_close: Some(r.repeat_on_close),
+                repeat_interval: r.repeat_interval,
+                is_loop: Some(r.is_loop),
+                loop_interval: r.loop_interval,
+                notify_on_trigger: Some(r.notify_on_trigger),
+                notify_on_complete: Some(r.notify_on_complete),
+                notify_on_timeout: Some(r.notify_on_timeout),
+                timeout_minutes: r.timeout_minutes,
+            },
+        })
+    }
 }
 
 /// 更新提醒请求

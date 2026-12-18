@@ -86,6 +86,30 @@
 
             <v-divider class="my-2"></v-divider>
 
+            <v-list-subheader class="text-primary font-weight-bold">提醒迁移</v-list-subheader>
+            <div class="px-4 pt-1 pb-3">
+              <p class="text-body-2 text-on-surface-variant mb-3">
+                将 JSON 文件复制到新电脑后导入。已有提醒会跳过，曾删除的提醒会恢复。
+              </p>
+              <div class="transfer-actions">
+                <v-btn
+                  variant="tonal" color="on-primary-container" prepend-icon="mdi-export-variant"
+                  :loading="transferring === 'export'" :disabled="!!transferring"
+                  @click="transfer('export')"
+                >导出提醒</v-btn>
+                <v-btn
+                  variant="outlined" color="on-primary-container" prepend-icon="mdi-import"
+                  :loading="transferring === 'import'" :disabled="!!transferring"
+                  @click="transfer('import')"
+                >导入提醒</v-btn>
+              </div>
+              <p class="text-caption text-medium-emphasis mt-3">
+                文件含明文提醒内容，不含操作日志和 Server酱密钥。请妥善保管。
+              </p>
+            </div>
+
+            <v-divider class="my-2"></v-divider>
+
             <!-- 关于 -->
             <v-list-subheader class="text-primary font-weight-bold">关于</v-list-subheader>
             <v-list-item class="px-4 py-2">
@@ -95,7 +119,7 @@
                 </v-avatar>
               </template>
               <v-list-item-title class="font-weight-medium">版本信息</v-list-item-title>
-              <v-list-item-subtitle>当前版本 v0.1.0</v-list-item-subtitle>
+              <v-list-item-subtitle>当前版本 v0.2.0</v-list-item-subtitle>
             </v-list-item>
           </v-list>
         </v-card>
@@ -103,7 +127,7 @@
     </v-main>
 
     <!-- Snackbar -->
-    <v-snackbar v-model="snackbar.show" :color="snackbar.color" location="top" rounded="pill">
+    <v-snackbar v-model="snackbar.show" :color="snackbar.color" location="bottom" rounded="lg">
       {{ snackbar.text }}
     </v-snackbar>
   </v-layout>
@@ -113,10 +137,14 @@
 import { ref, reactive, onMounted } from "vue";
 import { useRouter } from "vue-router";
 import { useSettingsStore } from "../stores/settings";
+import { useReminderStore } from "../stores/reminder";
+import { exportReminders, importReminders } from "../services/reminder";
 import TitleBar from "../components/common/TitleBar.vue";
 
 const router = useRouter();
 const settingsStore = useSettingsStore();
+const reminderStore = useReminderStore();
+const transferring = ref<"export" | "import" | null>(null);
 
 const settings = reactive({
   serverchanDomain: "",
@@ -141,6 +169,26 @@ onMounted(async () => {
 
 function goBack() {
   router.push("/");
+}
+
+async function transfer(action: "export" | "import") {
+  if (transferring.value) return;
+  transferring.value = action;
+  try {
+    if (action === "export") {
+      const count = await exportReminders();
+      if (count !== null) showSnackbar(`已导出 ${count} 条提醒`, "success");
+    } else {
+      const result = await importReminders();
+      if (!result) return;
+      if (result.imported) await reminderStore.loadReminders();
+      showSnackbar(`已导入 ${result.imported} 条，跳过 ${result.skipped} 条重复提醒`, "success");
+    }
+  } catch (error) {
+    showSnackbar(String(error), "error");
+  } finally {
+    transferring.value = null;
+  }
 }
 
 function toggleAutoStart() {
@@ -200,5 +248,15 @@ function showSnackbar(text: string, color: string) {
 <style scoped>
 .settings-container {
   height: 100vh;
+}
+
+.settings-container :deep(.v-main) {
+  overflow-y: auto;
+}
+
+.transfer-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 12px;
 }
 </style>

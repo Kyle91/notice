@@ -1,5 +1,5 @@
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::time::{interval, Duration};
+use tokio::time::Duration;
 use tokio::sync::Mutex;
 use chrono::{Local, Timelike, Datelike, DateTime, Utc};
 use std::collections::HashMap;
@@ -90,55 +90,25 @@ pub async fn remove_timeout_check(reminder_uuid: &str) {
     queue.remove(reminder_uuid);
 }
 
-/// 启动调度器
+/// 启动时立即检查。短时休眠后重新读取本地时钟，避免唤醒后逐分钟重放。
 pub async fn start_scheduler(app: AppHandle) {
-    println!("[调度器] 启动中...");
-
-    // 等待到下一分钟的整点
-    let now = Local::now();
-    let wait_secs = 60 - now.second() as u64;
-    println!("[调度器] 当前时间: {}, 等待 {} 秒后开始检查", now.format("%H:%M:%S"), wait_secs);
-
-    if wait_secs > 0 && wait_secs < 60 {
-        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-    }
-
-    println!("[调度器] 开始每分钟检查提醒");
-
-    // 每分钟检查一次
-    let mut interval = interval(Duration::from_secs(60));
-
+    let mut last_minute = None;
     loop {
-        interval.tick().await;
-
-        let check_time = Local::now();
-        println!("[调度器] {} 检查提醒...", check_time.format("%H:%M:%S"));
-
-        // 检查常规提醒
-        check_reminders(&app).await;
-
-        // 检查延迟队列
-        check_snooze_queue(&app).await;
-
-        // 检查循环队列
-        check_loop_queue(&app).await;
-
-        // 检查超时
-        check_timeout_queue(&app).await;
+        let now = Local::now();
+        let minute = now.timestamp().div_euclid(60);
+        if last_minute != Some(minute) {
+            last_minute = Some(minute);
+            check_reminders(&app, now).await;
+            check_snooze_queue(&app).await;
+            check_loop_queue(&app).await;
+            check_timeout_queue(&app).await;
+        }
+        let seconds = 60 - Local::now().second();
+        tokio::time::sleep(Duration::from_secs(seconds.min(5) as u64)).await;
     }
 }
 
-/// 检查常规提醒
-async fn check_reminders(app: &AppHandle) {
-    let now = Local::now();
-    let current_time = now.format("%H:%M").to_string();
-    let current_weekday = now.weekday().num_days_from_monday() as u8 + 1;
-    let current_day = now.day() as u8;
-    let today = now.format("%Y-%m-%d").to_string();
-
-    // 获取当月最后一天
-    let last_day_of_month = get_last_day_of_month(now.year(), now.month());
-
+async fn check_reminders(app: &AppHandle, now: DateTime<Local>) {
     let reminders = match reminder_repo::get_enabled_reminders() {
         Ok(r) => r,
         Err(e) => {
@@ -147,59 +117,43 @@ async fn check_reminders(app: &AppHandle) {
         }
     };
 
-    println!("[调度器] 当前时间: {}, 找到 {} 个启用的提醒", current_time, reminders.len());
-
     for reminder in reminders {
-        println!("[调度器]   - {} (设定时间: {})", reminder.title, reminder.remind_time);
-
-        if reminder.remind_time != current_time {
-            continue;
-        }
-
-        println!("[调度器]   >>> 时间匹配！检查是否今天已触发...");
-
-        // 检查今天是否已经触发过（避免重复触发）
-        if let Some(ref last_triggered) = reminder.last_triggered_at {
-            let last_triggered_date = last_triggered.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string();
-            if last_triggered_date == today {
-                println!("[调度器]   >>> 今天已触发过，跳过");
-                continue;
-            }
-        }
-
-        let should_trigger = match reminder.remind_type {
-            RemindType::Daily => true,
-            RemindType::Once => reminder.last_triggered_at.is_none(),
-            RemindType::Weekday => {
-                reminder.weekdays
-                    .as_ref()
-                    .map(|days| days.contains(&current_weekday))
-                    .unwrap_or(false)
-            }
-            RemindType::Monthly => {
-                reminder.monthdays
-                    .as_ref()
-                    .map(|days| {
-                        // 直接匹配当前日期
-                        if days.contains(&current_day) {
-                            return true;
-                        }
-                        // 如果今天是当月最后一天，检查是否有设置超过当月天数的日期
-                        // 例如：设置了31日，但2月只有28天，则在28日触发
-                        if current_day == last_day_of_month {
-                            days.iter().any(|&d| d > last_day_of_month)
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false)
-            }
-        };
-
-        if should_trigger {
-            println!("[调度器]   >>> 触发提醒: {}", reminder.title);
+        if is_due_today(&reminder, now) {
             trigger_reminder(app, &reminder).await;
         }
+    }
+}
+
+fn is_due_today(reminder: &Reminder, now: DateTime<Local>) -> bool {
+    let Some(time) = crate::utils::time::parse_time(&reminder.remind_time) else {
+        return false;
+    };
+    if !reminder.is_enabled || reminder.deleted_at.is_some() || time > now.time() {
+        return false;
+    }
+
+    let today = now.date_naive();
+    if let Some(last) = reminder.last_triggered_at {
+        if reminder.remind_type == RemindType::Once || last.with_timezone(&Local).date_naive() == today {
+            return false;
+        }
+    }
+
+    // 以分钟为单位。过了计划时间才新建、导入或重新启用的提醒从下次开始。
+    let updated = reminder.updated_at.with_timezone(&Local);
+    if updated.date_naive() == today && (updated.hour(), updated.minute()) > (time.hour(), time.minute()) {
+        return false;
+    }
+
+    match reminder.remind_type {
+        RemindType::Daily | RemindType::Once => true,
+        RemindType::Weekday => reminder.weekdays.as_ref().is_some_and(|days| {
+            days.contains(&(today.weekday().number_from_monday() as u8))
+        }),
+        RemindType::Monthly => reminder.monthdays.as_ref().is_some_and(|days| {
+            let last = get_last_day_of_month(today.year(), today.month());
+            days.iter().any(|&day| day.min(last) == today.day() as u8)
+        }),
     }
 }
 
@@ -345,7 +299,11 @@ async fn handle_timeout(app: &AppHandle, reminder: &Reminder) {
 
 /// 触发提醒
 async fn trigger_reminder(app: &AppHandle, reminder: &Reminder) {
-    trigger_reminder_internal(app, reminder, false).await;
+    match reminder_repo::claim_trigger(reminder) {
+        Ok(true) => trigger_reminder_internal(app, reminder, false).await,
+        Ok(false) => (), // 读取后已在其他窗口或进程中更改
+        Err(e) => eprintln!("[调度器] 记录触发时间失败: {}", e),
+    }
 }
 
 /// 触发提醒内部实现
@@ -359,13 +317,6 @@ async fn trigger_reminder_internal(app: &AppHandle, reminder: &Reminder, is_repe
 
     // 托盘图标闪动
     tray::start_tray_flash(app).await;
-
-    // 更新触发时间
-    if !is_repeat {
-        if let Err(e) = reminder_repo::update_triggered_at(&reminder.uuid) {
-            eprintln!("Failed to update triggered_at: {}", e);
-        }
-    }
 
     // 记录触发日志
     if let Err(e) = reminder_log_repo::create_triggered(
@@ -405,10 +356,12 @@ async fn trigger_reminder_internal(app: &AppHandle, reminder: &Reminder, is_repe
 
     // 发送 Server酱通知
     if reminder.notify_on_trigger {
-        send_serverchan_notification(
-            &format!("提醒触发: {}", reminder.title),
-            &reminder.content,
-        ).await;
+        // 网络恢复可能晚于系统唤醒，不要阻塞其他待补发的弹窗。
+        let title = format!("提醒触发: {}", reminder.title);
+        let content = reminder.content.clone();
+        tauri::async_runtime::spawn(async move {
+            send_serverchan_notification(&title, &content).await;
+        });
     }
 }
 
@@ -534,4 +487,71 @@ pub async fn dismiss_reminder_action(
     let _ = app.emit("reminder-dismissed", uuid.to_string());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::database::test_database;
+    use chrono::TimeZone;
+    use serde_json::json;
+
+    fn local(day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 2, day, hour, minute, 0).unwrap()
+    }
+
+    fn daily() -> Reminder {
+        let mut conn = test_database();
+        let rows = serde_json::from_value(json!([{
+            "uuid": uuid::Uuid::new_v4(), "title":"喝水", "remindTime":"10:30",
+            "remindType":"daily", "isEnabled":true, "sortOrder":0
+        }])).unwrap();
+        reminder_repo::import_configs(&mut conn, rows).unwrap();
+        let mut r = reminder_repo::read_all(&conn).unwrap().remove(0);
+        r.updated_at = local(1, 9, 0).to_utc();
+        r.created_at = r.updated_at;
+        r
+    }
+
+    #[test]
+    fn catch_up_today_once_without_replaying_previous_days() {
+        let mut r = daily();
+        assert!(!is_due_today(&r, local(25, 10, 29)));
+        assert!(is_due_today(&r, local(25, 10, 30)));
+        assert!(is_due_today(&r, local(25, 11, 0)));
+        r.last_triggered_at = Some(local(25, 11, 0).to_utc());
+        assert!(!is_due_today(&r, local(25, 23, 59)));
+        assert!(!is_due_today(&r, local(27, 0, 1)));
+        assert!(is_due_today(&r, local(27, 13, 0)));
+        r.remind_type = RemindType::Once;
+        assert!(!is_due_today(&r, local(27, 13, 0)));
+        r.last_triggered_at = None;
+        assert!(is_due_today(&r, local(27, 13, 0)));
+    }
+
+    #[test]
+    fn skip_inactive_and_newly_scheduled_past_times() {
+        let mut r = daily();
+        r.is_enabled = false;
+        assert!(!is_due_today(&r, local(25, 12, 0)));
+        r.is_enabled = true;
+        r.updated_at = local(25, 11, 0).to_utc();
+        assert!(!is_due_today(&r, local(25, 12, 0)));
+        assert!(is_due_today(&r, local(26, 12, 0)));
+        r.deleted_at = Some(local(26, 9, 0).to_utc());
+        assert!(!is_due_today(&r, local(26, 12, 0)));
+    }
+
+    #[test]
+    fn catch_up_respects_weekdays_and_short_months() {
+        let mut r = daily();
+        r.remind_type = RemindType::Weekday;
+        r.weekdays = Some(vec![5]);
+        assert!(is_due_today(&r, local(27, 12, 0)));
+        assert!(!is_due_today(&r, local(28, 12, 0)));
+        r.remind_type = RemindType::Monthly;
+        r.monthdays = Some(vec![31]);
+        assert!(!is_due_today(&r, local(27, 12, 0)));
+        assert!(is_due_today(&r, local(28, 12, 0)));
+    }
 }

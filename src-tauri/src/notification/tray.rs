@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager, image::Image, tray::TrayIconId};
+use tauri::{AppHandle, image::Image, tray::TrayIconId};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::{interval, Duration};
 

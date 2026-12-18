@@ -30,3 +30,15 @@ pub fn init_database(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
 pub fn get_connection() -> &'static Mutex<Connection> {
     DATABASE.get().expect("Database not initialized")
 }
+
+#[cfg(test)]
+pub(crate) fn test_database() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(include_str!("../../migrations/001_init.sql")).unwrap();
+    conn
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_database() {
+    DATABASE.set(Mutex::new(test_database())).unwrap();
+}

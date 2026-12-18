@@ -30,12 +30,6 @@ pub fn run() {
             let app_handle = app.handle().clone();
             storage::database::init_database(&app_handle)?;
 
-            // 启动调度器
-            let app_handle_clone = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                scheduler::manager::start_scheduler(app_handle_clone).await;
-            });
-
             // 创建托盘菜单
             let show_item = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -76,6 +70,7 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            tauri::async_runtime::spawn(scheduler::manager::start_scheduler(app_handle));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -109,6 +104,8 @@ pub fn run() {
             commands::reminder::snooze_reminder,
             commands::reminder::dismiss_reminder,
             commands::reminder::get_reminder_logs,
+            commands::transfer::export_reminders,
+            commands::transfer::import_reminders,
             // 设置相关
             commands::settings::get_settings,
             commands::settings::update_settings,
