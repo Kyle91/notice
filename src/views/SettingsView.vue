@@ -48,16 +48,27 @@
             <!-- 系统设置 -->
             <v-list-subheader class="text-primary font-weight-bold">系统</v-list-subheader>
             
-            <v-list-item class="px-4 py-2" @click="toggleAutoStart">
+            <v-list-item class="px-4 py-2" :disabled="autoStartBusy" @click="toggleAutoStart">
               <template #prepend>
                 <v-avatar color="secondary-container" size="40" class="mr-3">
                   <v-icon color="secondary">mdi-power</v-icon>
                 </v-avatar>
               </template>
               <v-list-item-title class="font-weight-medium">开机自启动</v-list-item-title>
-              <v-list-item-subtitle>随系统启动自动运行</v-list-item-subtitle>
+              <v-list-item-subtitle v-if="autoStartEnabled === null">
+                {{ autoStartBusy ? "正在检查系统启动项…" : "无法读取启动项，点击重试" }}
+              </v-list-item-subtitle>
+              <v-list-item-subtitle v-else-if="settings.autoStart && !autoStartEnabled" class="text-warning">
+                自启未生效，可重新开启
+              </v-list-item-subtitle>
+              <v-list-item-subtitle v-else>登录系统后自动运行</v-list-item-subtitle>
               <template #append>
-                <v-switch v-model="settings.autoStart" color="primary" hide-details @update:model-value="handleAutoStartChange" @click.stop></v-switch>
+                <v-switch
+                  v-if="autoStartEnabled !== null"
+                  :model-value="autoStartEnabled" :disabled="autoStartBusy"
+                  color="primary" hide-details aria-label="开机自启动"
+                  @update:model-value="toggleAutoStart" @click.stop
+                ></v-switch>
               </template>
             </v-list-item>
 
@@ -119,7 +130,7 @@
                 </v-avatar>
               </template>
               <v-list-item-title class="font-weight-medium">版本信息</v-list-item-title>
-              <v-list-item-subtitle>当前版本 v0.2.0</v-list-item-subtitle>
+              <v-list-item-subtitle>当前版本 v0.2.1</v-list-item-subtitle>
             </v-list-item>
           </v-list>
         </v-card>
@@ -134,17 +145,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted } from "vue";
+import { ref, reactive, onMounted, onUnmounted } from "vue";
 import { useRouter } from "vue-router";
 import { useSettingsStore } from "../stores/settings";
 import { useReminderStore } from "../stores/reminder";
 import { exportReminders, importReminders } from "../services/reminder";
+import { getAutoStart } from "../services/settings";
 import TitleBar from "../components/common/TitleBar.vue";
 
 const router = useRouter();
 const settingsStore = useSettingsStore();
 const reminderStore = useReminderStore();
 const transferring = ref<"export" | "import" | null>(null);
+const autoStartEnabled = ref<boolean | null>(null);
+const autoStartBusy = ref(false);
 
 const settings = reactive({
   serverchanDomain: "",
@@ -163,9 +177,12 @@ const snackbar = reactive({
 const snoozeOptions = [5, 10, 15, 30, 60];
 
 onMounted(async () => {
-  await settingsStore.loadSettings();
+  window.addEventListener("focus", refreshAutoStart);
+  await Promise.all([settingsStore.loadSettings(), refreshAutoStart()]);
   Object.assign(settings, settingsStore.settings);
 });
+
+onUnmounted(() => window.removeEventListener("focus", refreshAutoStart));
 
 function goBack() {
   router.push("/");
@@ -191,9 +208,17 @@ async function transfer(action: "export" | "import") {
   }
 }
 
-function toggleAutoStart() {
-  settings.autoStart = !settings.autoStart;
-  handleAutoStartChange(settings.autoStart);
+async function refreshAutoStart() {
+  if (autoStartBusy.value) return;
+  autoStartBusy.value = true;
+  try {
+    autoStartEnabled.value = await getAutoStart();
+  } catch (error) {
+    autoStartEnabled.value = null;
+    console.error("Failed to read auto start:", error);
+  } finally {
+    autoStartBusy.value = false;
+  }
 }
 
 async function testConnection() {
@@ -213,16 +238,22 @@ async function testConnection() {
   }
 }
 
-async function handleAutoStartChange(value: boolean | null) {
-  if (value === null) return;
+async function toggleAutoStart() {
+  if (autoStartBusy.value || settingsStore.loading) return;
+  if (autoStartEnabled.value === null) return refreshAutoStart();
+  const enabled = !autoStartEnabled.value;
+  autoStartBusy.value = true;
   try {
-    await settingsStore.setAutoStart(value);
-    await saveSettings();
+    await settingsStore.setAutoStart(enabled);
+    settings.autoStart = enabled;
+    autoStartEnabled.value = enabled;
+    return;
   } catch (error) {
-    console.error("Failed to set auto start:", error);
-    // 回滚状态
-    settings.autoStart = !value;
+    showSnackbar(`更新开机自启动失败：${error}`, "error");
+  } finally {
+    autoStartBusy.value = false;
   }
+  await refreshAutoStart();
 }
 
 async function saveSettings() {

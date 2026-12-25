@@ -62,7 +62,7 @@ pub fn update_all(settings: &AppSettings) -> Result<(), rusqlite::Error> {
     if let Some(ref sendkey) = settings.serverchan_sendkey {
         set("serverchan_sendkey", &serde_json::to_string(sendkey).unwrap())?;
     }
-    set("auto_start", &serde_json::to_string(&settings.auto_start).unwrap())?;
+    // auto_start 仅由 set_auto_start 写入，避免保存其他设置时覆盖自启偏好。
     set("default_snooze_interval", &serde_json::to_string(&settings.default_snooze_interval).unwrap())?;
     if let Some(ref pos) = settings.window_position {
         set("window_position", &serde_json::to_string(pos).unwrap())?;

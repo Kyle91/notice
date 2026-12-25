@@ -9,8 +9,8 @@ pub async fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-pub async fn update_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
-    settings_service::update_settings(&app, settings).map_err(|e| e.to_string())
+pub async fn update_settings(settings: AppSettings) -> Result<(), String> {
+    settings_service::update_settings(settings).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

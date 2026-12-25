@@ -9,48 +9,28 @@ pub fn get_settings(_app: &AppHandle) -> Result<AppSettings, Box<dyn std::error:
     Ok(settings_repo::get_all()?)
 }
 
-pub fn update_settings(app: &AppHandle, settings: AppSettings) -> Result<(), Box<dyn std::error::Error>> {
-    // 如果 auto_start 设置改变，同步更新系统自启动状态
-    let old_settings = settings_repo::get_all()?;
-    if old_settings.auto_start != settings.auto_start {
-        set_auto_start_internal(app, settings.auto_start)?;
-    }
-
+pub fn update_settings(settings: AppSettings) -> Result<(), Box<dyn std::error::Error>> {
     Ok(settings_repo::update_all(&settings)?)
 }
 
 pub fn set_auto_start(app: &AppHandle, enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    // 更新系统自启动
-    set_auto_start_internal(app, enabled)?;
+    let autostart_manager = app.autolaunch();
+    if enabled {
+        autostart_manager.enable()?;
+    } else {
+        autostart_manager.disable()?;
+    }
 
-    // 更新设置存储
+    if get_auto_start(app)? != enabled {
+        return Err("系统启动项未按预期更新，请检查系统启动设置".into());
+    }
+    // 仅记录上次成功设置的偏好，便于提示系统启动项已失效。
     settings_repo::set("auto_start", &serde_json::to_string(&enabled)?)?;
     Ok(())
 }
 
-fn set_auto_start_internal(app: &AppHandle, enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let autostart_manager = app.autolaunch();
-
-    if enabled {
-        autostart_manager.enable().map_err(|e| format!("Failed to enable autostart: {}", e))?;
-    } else {
-        autostart_manager.disable().map_err(|e| format!("Failed to disable autostart: {}", e))?;
-    }
-
-    Ok(())
-}
-
 pub fn get_auto_start(app: &AppHandle) -> Result<bool, Box<dyn std::error::Error>> {
-    // 优先从系统获取真实状态
-    let autostart_manager = app.autolaunch();
-    match autostart_manager.is_enabled() {
-        Ok(enabled) => Ok(enabled),
-        Err(_) => {
-            // 如果无法获取系统状态，从设置中读取
-            let settings = settings_repo::get_all()?;
-            Ok(settings.auto_start)
-        }
-    }
+    Ok(app.autolaunch().is_enabled()?)
 }
 
 pub fn get_next_reminder(_app: &AppHandle) -> Result<Option<Reminder>, Box<dyn std::error::Error>> {

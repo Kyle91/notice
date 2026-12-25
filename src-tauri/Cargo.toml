@@ -1,6 +1,6 @@
 [package]
 name = "dingdong"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "叮咚 - 提醒助手桌面应用"
 authors = [""]
